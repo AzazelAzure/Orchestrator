@@ -105,7 +105,13 @@ def test_build_binding_codex_uses_pins_and_executable(
     assert binding.executable == codex_bin
 
 
-def test_build_binding_rejects_conflicting_pins_profile(tmp_path: Path) -> None:
+def test_build_binding_rejects_conflicting_pins_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_bin = tmp_path / "codex"
+    codex_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    codex_bin.chmod(0o700)
+    monkeypatch.setenv("ORCH_PROVIDER_EXECUTABLE_CODEX", str(codex_bin))
     pins = {
         "ORCH_PROVIDER_MODEL": "gpt-5.6-sol",
         "ORCH_PROVIDER_ALLOWED_MODELS": "gpt-5.6-sol",
