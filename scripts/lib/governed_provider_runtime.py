@@ -9,6 +9,7 @@ import os
 import re
 import signal
 import socket
+import stat
 import subprocess
 import threading
 import time
@@ -37,6 +38,9 @@ GOVERNED_DISPATCH_REL = ".tmp/governed-provider-dispatch"
 LOCAL_LOCATOR_SUBDIR = ".local"
 DEFAULT_LOCK_TTL_SEC = 24 * 3600
 MONITOR_POLL_PATHS = ("monitor.json", "summary.json", "coordinator_delivery.json")
+CONSERVATIVE_AF_UNIX_PATH_LIMIT = 104
+_EPHEMERAL_SOCKET_DIR_PREFIX = "ogwd-"
+_EPHEMERAL_SOCKET_FILE_NAME = "s.sock"
 ABSOLUTE_PATH_PATTERN = re.compile(r"(?<![.\w])/(?:home|Users|tmp|srv|data|opt)/", re.IGNORECASE)
 
 
@@ -321,21 +325,147 @@ def acquire_worktree_lock(
     raise PreflightError("worktree_locked", "worktree already locked by another governed dispatch")
 
 
-def short_socket_path(evidence_dir: Path, provider: str) -> Path:
-    # Keep AF_UNIX paths short: single socket file directly under evidence_dir.
-    del provider
-    return evidence_dir / f"s{uuid.uuid4().hex[:6]}.sock"
+def _ephemeral_socket_base() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    base = Path(runtime_dir) if runtime_dir else Path("/tmp")
+    return base.resolve()
+
+
+def _is_managed_ephemeral_socket_home(dir_path: Path) -> bool:
+    try:
+        resolved = dir_path.resolve(strict=True)
+    except OSError:
+        return False
+    if not resolved.name.startswith(_EPHEMERAL_SOCKET_DIR_PREFIX):
+        return False
+    return resolved.parent.resolve() == _ephemeral_socket_base()
+
+
+def _cleanup_ephemeral_socket_home(dir_path: Path) -> None:
+    if not _is_managed_ephemeral_socket_home(dir_path):
+        return
+    socket_file = dir_path / _EPHEMERAL_SOCKET_FILE_NAME
+    try:
+        if socket_file.exists():
+            mode = socket_file.lstat().st_mode
+            if stat.S_ISSOCK(mode):
+                socket_file.unlink()
+    except OSError:
+        return
+    try:
+        dir_path.rmdir()
+    except OSError:
+        pass
+
+
+def ephemeral_socket_placement_valid(socket_path: Path, evidence_dir: Path) -> bool:
+    """Return whether an ephemeral socket path is allowed for governed dispatch."""
+    resolved_socket = socket_path.resolve()
+    resolved_evidence = evidence_dir.resolve()
+    if resolved_socket.is_relative_to(resolved_evidence):
+        return True
+    return _is_managed_ephemeral_socket_home(resolved_socket.parent)
+
+
+def allocate_ephemeral_unix_socket(evidence_dir: Path) -> tuple[Path, Path | None]:
+    """Allocate a per-run AF_UNIX socket path; use a short private dir when evidence is deep."""
+    evidence_dir = evidence_dir.resolve()
+    candidate = evidence_dir / f"s{uuid.uuid4().hex[:8]}.sock"
+    if len(os.fsencode(str(candidate))) <= CONSERVATIVE_AF_UNIX_PATH_LIMIT:
+        return candidate, None
+
+    base = _ephemeral_socket_base()
+    for _ in range(8):
+        ephemeral_home = base / f"{_EPHEMERAL_SOCKET_DIR_PREFIX}{uuid.uuid4().hex[:12]}"
+        try:
+            ephemeral_home.mkdir(mode=0o700, exist_ok=False)
+        except FileExistsError:
+            continue
+        os.chmod(ephemeral_home, 0o700)
+        socket_path = ephemeral_home / _EPHEMERAL_SOCKET_FILE_NAME
+        if len(os.fsencode(str(socket_path))) > CONSERVATIVE_AF_UNIX_PATH_LIMIT:
+            _cleanup_ephemeral_socket_home(ephemeral_home)
+            raise RuntimeError("ephemeral socket path exceeds conservative AF_UNIX limit")
+        return socket_path, ephemeral_home
+    raise RuntimeError("could not allocate ephemeral unix socket directory")
+
+
+class _EphemeralHostRunnerServer(HostRunnerServer):
+    def __init__(self, runner: HostRunner, ephemeral_socket_home: Path | None) -> None:
+        super().__init__(runner)
+        self._ephemeral_socket_home = ephemeral_socket_home
+        self._listener: socket.socket | None = None
+        self._stop_requested = threading.Event()
+
+    def serve_forever(self) -> None:
+        path = self.runner.binding.socket_path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(path.parent, 0o700)
+        if path.exists():
+            if not stat.S_ISSOCK(path.lstat().st_mode):
+                raise RuntimeError("refusing to replace non-socket path")
+            path.unlink()
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._listener = listener
+        try:
+            listener.bind(str(path))
+            os.chmod(path, 0o600)
+            listener.listen(8)
+            while not self._stop_requested.is_set():
+                listener.settimeout(0.25)
+                try:
+                    conn, _ = listener.accept()
+                    threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+                except socket.timeout:
+                    continue
+                except OSError:
+                    if self._stop_requested.is_set():
+                        break
+                    raise
+        finally:
+            try:
+                listener.close()
+            except OSError:
+                pass
+            self._listener = None
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            if self._ephemeral_socket_home is not None:
+                _cleanup_ephemeral_socket_home(self._ephemeral_socket_home)
+
+    def stop(self) -> None:
+        self._stop_requested.set()
+        listener = self._listener
+        if listener is not None:
+            try:
+                listener.close()
+            except OSError:
+                pass
+
+
+def release_ephemeral_host_runner(
+    server: HostRunnerServer,
+    thread: threading.Thread,
+    *,
+    join_timeout: float = 5.0,
+) -> None:
+    """Stop an ephemeral host-runner server thread and finish socket cleanup."""
+    if isinstance(server, _EphemeralHostRunnerServer):
+        server.stop()
+    thread.join(timeout=join_timeout)
 
 
 def start_ephemeral_host_runner(
     binding,
     evidence_dir: Path,
 ) -> tuple[HostRunnerServer, threading.Thread, Path, Any]:
-    """Start in-process HostRunner on a fresh per-run socket under evidence_dir."""
-    socket_path = short_socket_path(evidence_dir, binding.provider)
+    """Start in-process HostRunner on a fresh per-run socket with a short AF_UNIX path."""
+    socket_path, ephemeral_socket_home = allocate_ephemeral_unix_socket(evidence_dir)
     binding = replace(binding, socket_path=socket_path)
     runner = HostRunner(binding)
-    server = HostRunnerServer(runner)
+    server = _EphemeralHostRunnerServer(runner, ephemeral_socket_home)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     time.sleep(0.2)

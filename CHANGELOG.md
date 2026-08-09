@@ -18,6 +18,15 @@ the `flow_engine` Python package (`orchestrator` on PyPI metadata).
 
 ### Fixed
 
+- **Governed dispatch AF_UNIX socket path** — Ephemeral in-process HostRunner sockets
+  for governed dispatch and runtime acceptance are allocated under a short private
+  directory when evidence paths would exceed conservative `AF_UNIX` limits; private
+  socket homes are removed when each caller stops the server in its terminal `finally`
+  path via `release_ephemeral_host_runner`. `governed_provider_dispatch.py` and
+  `provider_runtime_acceptance.py` validate placement via path-aware
+  `ephemeral_socket_placement_valid` instead of string-prefix checks. Socket absolute
+  paths remain ephemeral and are not written to durable evidence JSON.
+
 - **Cursor implementation output format** — `cursor-implementation` invokes
   `--output-format json` (stable single terminal result) instead of `stream-json`,
   so evolving intermediate Cursor CLI event types no longer fail closed with `A3`

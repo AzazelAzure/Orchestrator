@@ -25,7 +25,9 @@ sys.path.insert(0, str(ROOT))
 
 from scripts.lib.governed_provider_runtime import (  # noqa: E402
     atomic_write_json,
+    ephemeral_socket_placement_valid,
     execute_coordinator_socket_delivery,
+    release_ephemeral_host_runner,
     start_ephemeral_host_runner,
 )
 from scripts.provider_live_acceptance import (  # noqa: E402
@@ -163,6 +165,7 @@ def run_provider_runtime_acceptance(
 
     provider_workspace = evidence_dir / "workspace"
     provider_workspace.mkdir(parents=True, exist_ok=True)
+    server = None
     server_thread = None
 
     try:
@@ -176,11 +179,11 @@ def run_provider_runtime_acceptance(
         )
         if binding.execution_profile != EXECUTION_PROFILE_ACCEPTANCE or not binding.acceptance_mode:
             raise PermissionError("acceptance harness requires execution_profile=acceptance")
-        _, server_thread, socket_path, binding = start_ephemeral_host_runner(
+        server, server_thread, socket_path, binding = start_ephemeral_host_runner(
             binding, evidence_dir
         )
-        if not str(socket_path.resolve()).startswith(str(evidence_dir.resolve())):
-            raise PermissionError("acceptance socket must live under ephemeral evidence_dir")
+        if not ephemeral_socket_placement_valid(socket_path, evidence_dir):
+            raise PermissionError("acceptance socket placement is invalid")
 
         db_path = evidence_dir / "runtime.db"
         kernel = Kernel.init(db_path)
@@ -321,8 +324,8 @@ def run_provider_runtime_acceptance(
             error=str(exc),
         )
     finally:
-        if server_thread is not None:
-            server_thread.join(timeout=1)
+        if server is not None and server_thread is not None:
+            release_ephemeral_host_runner(server, server_thread)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
