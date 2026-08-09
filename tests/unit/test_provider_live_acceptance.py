@@ -105,6 +105,25 @@ def test_build_binding_codex_uses_pins_and_executable(
     assert binding.executable == codex_bin
 
 
+def test_build_binding_rejects_conflicting_pins_profile(tmp_path: Path) -> None:
+    pins = {
+        "ORCH_PROVIDER_MODEL": "gpt-5.6-sol",
+        "ORCH_PROVIDER_ALLOWED_MODELS": "gpt-5.6-sol",
+        "ORCH_PROVIDER_CLI_VERSION": "0.146.0",
+        "ORCH_PROVIDER_PROFILE": "cursor-implementation",
+    }
+    from scripts.lib.governed_provider_runtime import ProfileConflictError
+
+    with pytest.raises(ProfileConflictError):
+        build_binding(
+            "codex",
+            root=tmp_path / "ws",
+            pins=pins,
+            run_dir=tmp_path / "run",
+            execution_profile="acceptance",
+        )
+
+
 def test_run_provider_acceptance_codex_mocked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

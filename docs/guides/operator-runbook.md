@@ -149,10 +149,31 @@ Produces remediated redelivery/restart/teardown evidence (see CHANGELOG 2026-07-
 ```bash
 python3 scripts/provider_live_acceptance.py --provider cursor
 python3 scripts/provider_live_acceptance.py --provider claude
-python3 scripts/provider_runtime_acceptance.py # coordinator/worker credit path
+python3 scripts/provider_runtime_acceptance.py # acceptance-only AM path
 ```
 
 Requires installation-local provider credentials and pin files. **Local acceptance only.**
+
+### Governed repository-workspace dispatch
+
+Repository implementation (`cursor-implementation`) uses `governed_provider_dispatch.py`
+—not `provider_runtime_acceptance.py`:
+
+```bash
+python3 scripts/governed_provider_dispatch.py \
+  --installation-root /path/to/installation-roots \
+  --workspace /path/to/clean-worktree \
+  --provider cursor \
+  --profile cursor-implementation \
+  --write-set src/foo.py tests/test_foo.py \
+  --task-file /path/to/task.md \
+  --run-id slice-20260809
+```
+
+Stdout prints one JSON line (`run_id`, `evidence_dir_rel`, `monitor_rel`) before
+blocking work. Poll `.tmp/governed-provider-dispatch/<run_id>/monitor.json` then
+`summary.json`. Detached shell exit is not failure; no automatic paid retry.
+Ephemeral worktree locator: `.tmp/governed-provider-dispatch/.local/<run_id>.workspace`.
 
 ---
 
