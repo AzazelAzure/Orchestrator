@@ -5,6 +5,17 @@ the `flow_engine` Python package (`orchestrator` on PyPI metadata).
 
 ## [Unreleased]
 
+### Added
+
+- **ORCH-GWD-2026-08-09** — Governed repository-workspace dispatch:
+  `scripts/governed_provider_dispatch.py` selects a clean Git worktree under a
+  required `--installation-root`, binds `ProviderBinding.workspace_root`, runs
+  coordinator lifecycle with credit reservation/settlement, and uses an ephemeral
+  in-process HostRunner socket (not `host_runner_main` daemons). Durable evidence
+  is path-private (digest/token fields); per-worktree git-dir locks prevent
+  concurrent dispatch; `build_binding` rejects pins/profile conflicts; acceptance
+  harness remains acceptance-only via `provider_runtime_acceptance.py`.
+
 ### Fixed
 
 - **Cursor implementation output format** — `cursor-implementation` invokes

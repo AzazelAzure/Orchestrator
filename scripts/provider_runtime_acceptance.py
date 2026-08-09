@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Provider runtime acceptance — AM-04/05/06 through coordinator/worker_delivery path.
 
+Acceptance-only: isolated empty read-only workspace, execution_profile=acceptance.
+Not for repository implementation campaigns — use governed_provider_dispatch.py.
+
 Real Codex/Cursor/Claude calls via HostRunner socket bound into StateCoordinator
 commands (preflight → snapshot pin → prepare → invoke → settle) with credit
 reservation and settlement. Not host-runner-only direct invoke.
@@ -10,12 +13,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
-import threading
-import time
-import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -23,6 +22,19 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT))
+
+from scripts.lib.governed_provider_runtime import (  # noqa: E402
+    atomic_write_json,
+    execute_coordinator_socket_delivery,
+    start_ephemeral_host_runner,
+)
+from scripts.provider_live_acceptance import (  # noqa: E402
+    acceptance_checks,
+    acceptance_success,
+    acceptance_task_packet,
+    build_binding,
+    load_env_file,
+)
 
 from flow_engine.application import ensure_queue, init_project, submit_work  # noqa: E402
 from flow_engine.application.credit_service import credit_usage  # noqa: E402
@@ -33,34 +45,20 @@ from flow_engine.application.runtime_service import (  # noqa: E402
 )
 from flow_engine.control_plane.bootstrap import bootstrap_test_principals  # noqa: E402
 from flow_engine.coordinator import (  # noqa: E402
-    CommandContext,
-    RuntimeCommand,
     StateCoordinator,
     SystemTestGrant,
 )
 from flow_engine.domain.states import PrincipalRole, Surface  # noqa: E402
 from flow_engine.persistence import Kernel  # noqa: E402
 from flow_engine.persistence.transactions import transaction  # noqa: E402
-from flow_engine.providers.host_runner import (  # noqa: E402
-    HostRunner,
-    HostRunnerServer,
-    UnixSocketClient,
-    authorize_provider_packet,
-    canonical_invocation_packet,
-    redact,
-)
-from scripts.provider_live_acceptance import (  # noqa: E402
-    ACCEPTANCE_TOKEN,
-    acceptance_checks,
-    acceptance_success,
-    acceptance_task_packet,
-    build_binding,
-    load_env_file,
-    redact_evidence,
-)
+from flow_engine.providers.cli_registry import EXECUTION_PROFILE_ACCEPTANCE  # noqa: E402
+from flow_engine.providers.host_runner import redact  # noqa: E402
 
 DEFAULT_PROVIDERS = ("codex", "cursor", "claude")
 ACCEPTANCE_MATRIX = {"codex": "AM-04", "cursor": "AM-05", "claude": "AM-06"}
+
+
+from flow_engine.providers.host_runner import canonical_invocation_packet  # noqa: E402
 
 
 def governed_acceptance_packet(provider: str) -> dict[str, Any]:
@@ -70,12 +68,6 @@ def governed_acceptance_packet(provider: str) -> dict[str, Any]:
         "sensitivity": "internal",
         "allowed_providers": [provider],
     })
-
-
-def short_socket_path(root: Path, provider: str) -> Path:
-    directory = root / ".tmp" / "sockets"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return directory / f"{provider[:4]}-{uuid.uuid4().hex[:8]}.sock"
 
 
 @dataclass(frozen=True)
@@ -90,11 +82,7 @@ class ProviderRuntimeOutcome:
 
 
 def write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(redact_evidence(payload), indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    atomic_write_json(path, payload)
 
 
 def default_run_id() -> str:
@@ -144,158 +132,6 @@ def credit_snapshot(conn, *, run_id: str, invocation_id: str) -> dict[str, Any]:
     }
 
 
-def _worker_context(provider: str) -> CommandContext:
-    return CommandContext(
-        principal_id=f"worker.provider.{provider}",
-        role=PrincipalRole.WORKER,
-        surface=Surface.WORKER,
-        grant=None,
-    )
-
-
-def _accept(coord: StateCoordinator, command: RuntimeCommand) -> dict[str, Any]:
-    with transaction(coord.connection):
-        return coord.accept(command)
-
-
-def execute_coordinator_socket_delivery(
-    *,
-    coord: StateCoordinator,
-    provider: str,
-    job_id: str,
-    attempt_id: str,
-    socket_path: Path,
-    host_token: str,
-) -> dict[str, Any]:
-    """Mirror production Celery socket worker using in-process coordinator."""
-    ctx = _worker_context(provider)
-    task_id = f"acceptance-{uuid.uuid4().hex[:8]}"
-
-    claim = _accept(
-        coord,
-        RuntimeCommand(
-            command_type="delivery.claim",
-            target_id=job_id,
-            payload={
-                "job_id": job_id,
-                "attempt_id": attempt_id,
-                "celery_task_id": task_id,
-            },
-            idempotency_key=f"claim|{job_id}|{task_id}",
-            context=ctx,
-        ),
-    )
-    if claim.get("status") == "rejected":
-        return {"stage": "delivery.claim", "envelope": claim}
-
-    preflight_envelope = _accept(
-        coord,
-        RuntimeCommand(
-            command_type="runtime.worker_preflight",
-            target_id=attempt_id,
-            payload={"attempt_id": attempt_id, "delivery_job_id": job_id},
-            idempotency_key=f"preflight|{job_id}|{attempt_id}",
-            context=ctx,
-        ),
-    )
-    prepared = preflight_envelope["result"]["preflight"]
-    if prepared["provider"] != provider:
-        raise PermissionError("provider queue/binding mismatch")
-
-    client = UnixSocketClient(provider, socket_path, host_token)
-    authorize_provider_packet(prepared["payload"], provider)
-    handshake = client.request("handshake")
-
-    snapshot_envelope = _accept(
-        coord,
-        RuntimeCommand(
-            command_type="runtime.worker_snapshot",
-            target_id=prepared["invocation_id"],
-            payload={
-                "invocation_id": prepared["invocation_id"],
-                "provider": provider,
-                "snapshot": handshake["snapshot"],
-                "snapshot_digest": handshake["snapshot_digest"],
-            },
-            idempotency_key=(
-                f"snapshot|{prepared['invocation_id']}|{handshake['snapshot_digest']}"
-            ),
-            context=ctx,
-        ),
-    )
-    if snapshot_envelope.get("status") != "applied":
-        return {"stage": "runtime.worker_snapshot", "envelope": snapshot_envelope}
-
-    pinned = snapshot_envelope["result"]["snapshot"]
-    packet_request = {
-        "invocation_id": prepared["invocation_id"],
-        "attempt_id": prepared["attempt_id"],
-        "provider": provider,
-        "credit_reservation_id": pinned["binding"]["credit_reservation_id"],
-        "packet_digest": pinned["binding"]["packet_digest"],
-        "snapshot_digest": handshake["snapshot_digest"],
-        "binding_digest": pinned["binding_digest"],
-        "execution_profile": pinned["binding"]["execution_profile"],
-        "task_packet": prepared["payload"],
-        "cwd": ".",
-    }
-    client.request("validate_packet", **packet_request)
-
-    intent_envelope = _accept(
-        coord,
-        RuntimeCommand(
-            command_type="runtime.worker_prepare",
-            target_id=attempt_id,
-            payload={
-                "attempt_id": attempt_id,
-                "delivery_job_id": job_id,
-                "lease_token": f"lease|{job_id}|{attempt_id}|{ctx.principal_id}",
-            },
-            idempotency_key=f"prepare|{job_id}|{attempt_id}",
-            context=ctx,
-        ),
-    )
-    prepared_delivery = intent_envelope["result"]["prepared"]
-    result = client.request("invoke", **packet_request)
-
-    provider_result = None
-    if result.get("outcome") != "outcome_unknown":
-        provider_result = {
-            "outcome": result["outcome"],
-            "evidence": {
-                "provider_call_id": result.get("provider_call_id"),
-                "truncated": bool(result.get("truncated")),
-            },
-            "anomalies": result.get("anomalies") or [],
-            "delivery_id": str(result.get("provider_call_id") or prepared_delivery["invocation_id"]),
-            "provider_call_id": result.get("provider_call_id"),
-            "redacted_output": result.get("redacted_output", ""),
-            "truncated": bool(result.get("truncated")),
-            "snapshot_digest": handshake["snapshot_digest"],
-            "binding_digest": result.get("binding_digest"),
-        }
-
-    settle_envelope = _accept(
-        coord,
-        RuntimeCommand(
-            command_type="runtime.worker_settle",
-            target_id=attempt_id,
-            payload={"prepared": prepared_delivery, "provider_result": provider_result},
-            idempotency_key=f"settle|{job_id}|{attempt_id}",
-            context=ctx,
-        ),
-    )
-    return {
-        "claim": claim,
-        "preflight": preflight_envelope,
-        "snapshot": snapshot_envelope,
-        "prepare": intent_envelope,
-        "invoke_result": result,
-        "settle": settle_envelope,
-        "provider_result": provider_result,
-    }
-
-
 def pins_available(root: Path, provider: str) -> bool:
     return (root / ".local" / "provider" / f"{provider}.pins.env").is_file()
 
@@ -327,24 +163,24 @@ def run_provider_runtime_acceptance(
 
     provider_workspace = evidence_dir / "workspace"
     provider_workspace.mkdir(parents=True, exist_ok=True)
-    server_thread: threading.Thread | None = None
+    server_thread = None
 
     try:
         pins = load_env_file(pins_path)
-        socket_path = short_socket_path(root, provider)
         binding = build_binding(
             provider,
             root=provider_workspace,
             pins=pins,
             run_dir=evidence_dir,
-            execution_profile="acceptance",
+            execution_profile=EXECUTION_PROFILE_ACCEPTANCE,
         )
-        binding = replace(binding, socket_path=socket_path)
-        runner = HostRunner(binding)
-        server = HostRunnerServer(runner)
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-        time.sleep(0.3)
+        if binding.execution_profile != EXECUTION_PROFILE_ACCEPTANCE or not binding.acceptance_mode:
+            raise PermissionError("acceptance harness requires execution_profile=acceptance")
+        _, server_thread, socket_path, binding = start_ephemeral_host_runner(
+            binding, evidence_dir
+        )
+        if not str(socket_path.resolve()).startswith(str(evidence_dir.resolve())):
+            raise PermissionError("acceptance socket must live under ephemeral evidence_dir")
 
         db_path = evidence_dir / "runtime.db"
         kernel = Kernel.init(db_path)

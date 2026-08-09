@@ -23,6 +23,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from scripts.lib.governed_provider_runtime import (  # noqa: E402
+    resolve_profile_authority,
+)
+
 from flow_engine.providers.cursor_env import bootstrap_cursor_host_runner_env  # noqa: E402
 from flow_engine.providers.host_runner import (  # noqa: E402
     HostRunner,
@@ -107,7 +111,7 @@ def build_binding(
     cli_version_pin = pins.get("ORCH_PROVIDER_CLI_VERSION", "").strip()
     if not cli_version_pin:
         raise RuntimeError("ORCH_PROVIDER_CLI_VERSION pin required in provider pins env")
-    profile = pins.get("ORCH_PROVIDER_PROFILE", execution_profile).strip()
+    profile = resolve_profile_authority(pins, execution_profile)
     if provider == "cursor":
         bootstrap_cursor_host_runner_env(root)
     return ProviderBinding(

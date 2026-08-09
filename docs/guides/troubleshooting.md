@@ -362,6 +362,20 @@ Probe glob patterns in ops summary are optional aggregates — absence is not fa
 
 ---
 
+## Governed dispatch detachment vs failure
+
+| Symptom | Likely cause | Action |
+|---------|----------------|--------|
+| Shell returned while work continues | Normal detach | Poll `monitor.json` → `summary.json` under `.tmp/governed-provider-dispatch/<run_id>/` |
+| `preflight.json` code `worktree_locked` | Another dispatch holds the worktree lock | Poll the other run's monitor or wait; do not force-delete a live lock |
+| `write_set_validation=fail` in `summary.json` | Undeclared git mutation | Inspect `changed_paths`; fix worktree; do not auto-retry paid dispatch |
+| `profile_conflict` at preflight | Pins `ORCH_PROVIDER_PROFILE` disagrees with `--profile` | Align pins or CLI profile before dispatch |
+
+Durable evidence JSON never contains absolute workspace paths; use `run_id` and
+`evidence_dir_rel` from stdout to reconnect.
+
+---
+
 ## When to stop and escalate
 
 - Suspected credential compromise → rotate tokens, revoke credentials via API.

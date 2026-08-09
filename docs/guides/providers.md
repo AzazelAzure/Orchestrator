@@ -56,7 +56,15 @@ Unknown or mismatched pins fail closed during handshake.
 
 Profiles are explicit in the host-runner binding (`ORCH_PROVIDER_PROFILE`) and must
 match the signed invocation packet `execution_profile` field. Unknown or provider-incompatible
-profiles are denied; acceptance is never silently upgraded.
+profiles are denied; acceptance is never silently upgraded. Explicit
+`execution_profile` passed to `build_binding` is authoritative: `ORCH_PROVIDER_PROFILE`
+in pins must match or be absent — silent override is rejected.
+
+**Governed dispatch vs acceptance:** `scripts/governed_provider_dispatch.py` is the
+operator entry for repository `cursor-implementation` campaigns (clean worktree,
+non-empty `write_set`, required `--installation-root`). `provider_runtime_acceptance.py`
+remains acceptance-only (AM-04/05/06) with an ephemeral isolated workspace — not for
+repository implementation.
 
 **Adapter snapshot schema (persistence vs settlement):** new `runtime.worker_snapshot`
 persistence requires the full bootstrap field set (including `cli_version_pin`,
@@ -155,7 +163,8 @@ All runs in one campaign share the same explicit `--budget-scope-id`.
 | Script | Purpose |
 |--------|---------|
 | `scripts/provider_live_acceptance.py` | One minimal real CLI call per provider in isolated acceptance mode |
-| `scripts/provider_runtime_acceptance.py` | AM-05/06 through coordinator/worker_delivery with credit reserve/settle |
+| `scripts/provider_runtime_acceptance.py` | AM-05/06 through coordinator/worker_delivery with credit reserve/settle (acceptance-only) |
+| `scripts/governed_provider_dispatch.py` | Repository implementation dispatch: clean worktree, write_set, coordinator path |
 | `scripts/verification_ladder.py` | L1–L4 ladder; writes `.tmp/verification-ladder/<run_id>/summary.json` |
 
 **Local candidate only.** Passing bounded acceptance does not close external
