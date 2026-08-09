@@ -7,6 +7,12 @@ the `flow_engine` Python package (`orchestrator` on PyPI metadata).
 
 ### Fixed
 
+- **Cursor implementation output format** — `cursor-implementation` invokes
+  `--output-format json` (stable single terminal result) instead of `stream-json`,
+  so evolving intermediate Cursor CLI event types no longer fail closed with `A3`
+  unsupported provider event type; `acceptance` retains `stream-json` for progress.
+  Host runner bounded parsing, terminal identity, `outcome_unknown`, caps, git
+  evidence, and write-set enforcement unchanged for the single terminal JSON line.
 - **Codex terminal identity fallback** — Codex 0.146.0 emits `thread_id` on
   `thread.started` then `turn.completed` without identity fields; host runner
   retains the first validated `provider_call_id` / `session_id` / `thread_id` /

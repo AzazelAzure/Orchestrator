@@ -212,8 +212,8 @@ env beyond explicit allowlist, or implement automatic paid retry.
 
 | Provider | Profile | Notable argv / stream behavior |
 |----------|---------|-------------------------------|
-| Cursor | `acceptance` | `--mode ask`, `--trust` |
-| Cursor | `cursor-implementation` | Default write mode (no `--mode`; CLI permits only `plan`/`ask`); `--force` |
+| Cursor | `acceptance` | `--output-format stream-json` (progress events); `--mode ask`, `--trust` |
+| Cursor | `cursor-implementation` | `--output-format json` (stable terminal result only; avoids evolving intermediate stream types); default write mode (no `--mode`; CLI permits only `plan`/`ask`); `--force` |
 | Claude | `acceptance` | All tools disallowed via `--disallowedTools`; `--max-turns 8`; `--max-budget-usd 1.00` |
 | Claude | `claude-independent-review-merge` | Disallows Edit/Write only; `--permission-mode bypassPermissions` (headless authorized Bash/gh); `--max-turns 32`; `--max-budget-usd 4.00` |
 | Codex | `acceptance` | `--skip-git-repo-check` (isolated empty non-git workspace), `--sandbox read-only` |
@@ -222,8 +222,10 @@ env beyond explicit allowlist, or implement automatic paid retry.
   `success` (complete when identity present) or error family
   (`error_during_execution`, `error_max_turns`, `error_max_budget_usd`,
   `error_max_structured_output_retries` — reconciliation required) |
-| Cursor | all | Observed `cursor-events-v1` types: `system`, `user`, `assistant`,
-  `tool_call`, `result`, `error`, `thinking` |
+| Cursor | `acceptance` | Observed `cursor-events-v1` stream-json types: `system`, `user`,
+  `assistant`, `tool_call`, `result`, `error`, `thinking` |
+| Cursor | `cursor-implementation` | Terminal `json` mode emits one `result` object; unknown event types
+  remain rejected if present |
 | Codex | all | `thread.started` / `turn.completed` event family; identity may arrive on
   nonterminal events (e.g. `thread_id` on `thread.started`) before terminal
   `turn.completed` |
