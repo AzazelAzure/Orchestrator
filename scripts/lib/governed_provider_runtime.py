@@ -30,6 +30,7 @@ from flow_engine.providers.host_runner import (
     HostRunnerServer,
     UnixSocketClient,
     authorize_provider_packet,
+    redact,
 )
 
 GOVERNED_DISPATCH_REL = ".tmp/governed-provider-dispatch"
@@ -153,6 +154,23 @@ def assert_no_private_paths_in_value(
     if isinstance(value, list):
         for item in value:
             assert_no_private_paths_in_value(item, forbidden_literals)
+
+
+def sanitize_durable_text(text: str, forbidden_literals: tuple[str, ...]) -> str:
+    cleaned = redact(text)
+    for literal in forbidden_literals:
+        if literal:
+            cleaned = cleaned.replace(literal, "[PATH_REDACTED]")
+    return cleaned
+
+
+def persist_durable_json(
+    path: Path,
+    payload: Any,
+    forbidden_literals: tuple[str, ...],
+) -> None:
+    assert_no_private_paths_in_value(payload, forbidden_literals)
+    atomic_write_json(path, payload)
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
@@ -511,19 +529,7 @@ def run_workspace_preflight(
         resolve_git_workspace(workspace, workspace)
     except GitWorkspaceEvidenceError:
         raise PreflightError("not_git_worktree", "workspace is not a git worktree") from None
-
-    porcelain = subprocess.run(
-        ["git", "status", "--porcelain"],
-        cwd=workspace,
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if porcelain.stdout.strip():
-        raise PreflightError("dirty_worktree", "worktree is not clean")
-    checks.append("clean_tree")
+    checks.append("git_worktree")
 
     if expected_head:
         head = subprocess.run(
@@ -544,7 +550,7 @@ def run_workspace_preflight(
     try:
         validate_write_set(write_set, workspace)
     except (PermissionError, ValueError) as exc:
-        raise PreflightError("invalid_write_set", str(exc)) from exc
+        raise PreflightError("invalid_write_set", "write_set validation failed") from exc
     checks.append("write_set")
 
     git_dir = resolve_git_dir(workspace)
@@ -560,7 +566,7 @@ def run_workspace_preflight(
     try:
         resolve_profile_authority(pins, execution_profile)
     except ProfileConflictError as exc:
-        raise PreflightError("profile_conflict", str(exc)) from exc
+        raise PreflightError("profile_conflict", "execution profile authority conflict") from exc
     checks.append("profile")
 
     tokens = privacy_tokens(installation_root, workspace, git_dir)

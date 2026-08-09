@@ -31,15 +31,16 @@ from scripts.lib.governed_provider_runtime import (  # noqa: E402
     WorktreeLockHandle,
     acquire_worktree_lock,
     assert_no_private_paths_in_value,
-    atomic_write_json,
     collect_forbidden_path_literals,
     evidence_dir_rel,
     execute_coordinator_socket_delivery,
+    persist_durable_json,
     register_interrupt_handler,
     register_lock_cleanup,
     remove_ephemeral_workspace_locator,
     resolve_git_dir,
     run_workspace_preflight,
+    sanitize_durable_text,
     start_ephemeral_host_runner,
     write_ephemeral_workspace_locator,
 )
@@ -65,7 +66,6 @@ from flow_engine.providers.git_workspace_evidence import (  # noqa: E402
 )
 from flow_engine.providers.host_runner import (  # noqa: E402
     canonical_invocation_packet,
-    redact,
     validate_write_set,
 )
 
@@ -84,10 +84,12 @@ def default_run_id() -> str:
     return datetime.now(UTC).strftime("governed-%Y%m%dT%H%M%SZ")
 
 
-def build_task_packet(task_text: str, write_set: list[str]) -> dict[str, Any]:
+def build_task_packet(task_text: str, write_set: list[str], provider: str) -> dict[str, Any]:
     return canonical_invocation_packet({
         "objective": task_text.strip(),
         "write_set": write_set,
+        "sensitivity": "internal",
+        "allowed_providers": [provider],
     })
 
 
@@ -116,6 +118,30 @@ def credit_snapshot(conn, *, run_id: str, invocation_id: str) -> dict[str, Any]:
     }
 
 
+def _record_preflight_failure(
+    evidence_dir: Path,
+    forbidden_literals: tuple[str, ...],
+    *,
+    code: str,
+    message: str,
+    run_id: str,
+) -> None:
+    preflight_payload = {
+        "status": "failed",
+        "code": code,
+        "error": sanitize_durable_text(message, forbidden_literals),
+    }
+    summary_payload = {
+        "run_id": run_id,
+        "outcome": "preflight_failed",
+        "error_code": code,
+        "detached_safe": True,
+        "auto_retry": False,
+    }
+    persist_durable_json(evidence_dir / "preflight.json", preflight_payload, forbidden_literals)
+    persist_durable_json(evidence_dir / "summary.json", summary_payload, forbidden_literals)
+
+
 def run_governed_dispatch(
     *,
     root: Path,
@@ -130,14 +156,14 @@ def run_governed_dispatch(
     pins: dict[str, str],
     dispatch_hook: Callable[..., dict[str, Any]] | None = None,
 ) -> GovernedDispatchResult:
-    workspace = workspace.resolve()
+    workspace_input = workspace
     installation_root = installation_root.resolve()
     evidence_dir = root / GOVERNED_DISPATCH_REL / run_id
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    forbidden_literals = collect_forbidden_path_literals(
+    early_forbidden = collect_forbidden_path_literals(
         installation_root=installation_root,
-        workspace=workspace,
-        git_dir=resolve_git_dir(workspace),
+        workspace=installation_root,
+        git_dir=installation_root,
     )
 
     monitor_payload = {
@@ -151,20 +177,38 @@ def run_governed_dispatch(
         "auto_retry": False,
         "updated_at": datetime.now(UTC).isoformat(),
     }
-    atomic_write_json(evidence_dir / "monitor.json", monitor_payload)
+    persist_durable_json(evidence_dir / "monitor.json", monitor_payload, early_forbidden)
     stdout_line = {
         "run_id": run_id,
         "evidence_dir_rel": evidence_dir_rel(root, evidence_dir),
         "monitor_rel": f"{evidence_dir_rel(root, evidence_dir)}/monitor.json",
     }
-    assert_no_private_paths_in_value(stdout_line, forbidden_literals)
+    assert_no_private_paths_in_value(stdout_line, early_forbidden)
     print(json.dumps(stdout_line, sort_keys=True))
 
-    write_ephemeral_workspace_locator(root, run_id, workspace)
+    if workspace_input.is_symlink():
+        _record_preflight_failure(
+            evidence_dir,
+            early_forbidden,
+            code="symlink_workspace",
+            message="workspace root must not be a symlink",
+            run_id=run_id,
+        )
+        raise PreflightError("symlink_workspace", "workspace root must not be a symlink")
+
+    workspace = workspace_input.resolve()
+    forbidden_literals = early_forbidden
     lock: WorktreeLockHandle | None = None
     server_thread: threading.Thread | None = None
 
     try:
+        forbidden_literals = collect_forbidden_path_literals(
+            installation_root=installation_root,
+            workspace=workspace,
+            git_dir=resolve_git_dir(workspace),
+        )
+
+        write_ephemeral_workspace_locator(root, run_id, workspace)
         preflight = run_workspace_preflight(
             root=root,
             workspace=workspace,
@@ -175,12 +219,12 @@ def run_governed_dispatch(
             execution_profile=profile,
             expected_head=expected_head,
         )
-        atomic_write_json(evidence_dir / "preflight.json", preflight)
+        persist_durable_json(evidence_dir / "preflight.json", preflight, forbidden_literals)
 
         if profile not in V1_IMPLEMENTATION_PROFILES:
             raise PreflightError("invalid_profile", f"profile {profile!r} not supported in v1")
 
-        task_packet = build_task_packet(task_text, write_set)
+        task_packet = build_task_packet(task_text, write_set, provider)
         lock = acquire_worktree_lock(
             root=root,
             installation_root=installation_root,
@@ -192,13 +236,14 @@ def run_governed_dispatch(
         register_interrupt_handler(lock, evidence_dir, root, run_id)
 
         baseline = capture_git_baseline(workspace, workspace)
-        atomic_write_json(
+        persist_durable_json(
             evidence_dir / "baseline.json",
             {
                 "baseline_digest": baseline.baseline_digest,
                 "baseline_head": baseline.baseline_head,
                 "baseline_untracked_count": len(baseline.baseline_untracked),
             },
+            forbidden_literals,
         )
 
         binding = build_binding(
@@ -214,7 +259,7 @@ def run_governed_dispatch(
                 "effective binding profile mismatch",
             )
 
-        atomic_write_json(
+        persist_durable_json(
             evidence_dir / "monitor.json",
             {
                 **monitor_payload,
@@ -222,6 +267,7 @@ def run_governed_dispatch(
                 "lock_owner_run_id": run_id,
                 "updated_at": datetime.now(UTC).isoformat(),
             },
+            forbidden_literals,
         )
 
         _, server_thread, socket_path, binding = start_ephemeral_host_runner(binding, evidence_dir)
@@ -277,9 +323,11 @@ def run_governed_dispatch(
             credit_before = credit_snapshot(
                 kernel.connection, run_id=run_row_id, invocation_id=invocation_id
             )
-            atomic_write_json(evidence_dir / "credit_before_dispatch.json", credit_before)
+            persist_durable_json(
+                evidence_dir / "credit_before_dispatch.json", credit_before, forbidden_literals
+            )
 
-            atomic_write_json(
+            persist_durable_json(
                 evidence_dir / "monitor.json",
                 {
                     **monitor_payload,
@@ -287,6 +335,7 @@ def run_governed_dispatch(
                     "lock_owner_run_id": run_id,
                     "updated_at": datetime.now(UTC).isoformat(),
                 },
+                forbidden_literals,
             )
 
             coord = StateCoordinator(kernel.connection)
@@ -308,9 +357,11 @@ def run_governed_dispatch(
                     socket_path=socket_path,
                     host_token=binding.auth_token,
                 )
-            atomic_write_json(evidence_dir / "coordinator_delivery.json", delivery_trace)
+            persist_durable_json(
+                evidence_dir / "coordinator_delivery.json", delivery_trace, forbidden_literals
+            )
 
-            atomic_write_json(
+            persist_durable_json(
                 evidence_dir / "monitor.json",
                 {
                     **monitor_payload,
@@ -318,12 +369,15 @@ def run_governed_dispatch(
                     "lock_owner_run_id": run_id,
                     "updated_at": datetime.now(UTC).isoformat(),
                 },
+                forbidden_literals,
             )
 
             credit_after = credit_snapshot(
                 kernel.connection, run_id=run_row_id, invocation_id=invocation_id
             )
-            atomic_write_json(evidence_dir / "credit_after_settle.json", credit_after)
+            persist_durable_json(
+                evidence_dir / "credit_after_settle.json", credit_after, forbidden_literals
+            )
 
             invoke_result = delivery_trace.get("invoke_result") or {}
             write_evidence = invoke_result.get("write_evidence") or {}
@@ -357,8 +411,8 @@ def run_governed_dispatch(
                 "detached_safe": True,
                 "auto_retry": False,
             }
-            atomic_write_json(evidence_dir / "summary.json", summary)
-            atomic_write_json(
+            persist_durable_json(evidence_dir / "summary.json", summary, forbidden_literals)
+            persist_durable_json(
                 evidence_dir / "monitor.json",
                 {
                     **monitor_payload,
@@ -366,11 +420,8 @@ def run_governed_dispatch(
                     "lock_owner_run_id": run_id,
                     "updated_at": datetime.now(UTC).isoformat(),
                 },
+                forbidden_literals,
             )
-            assert_no_private_paths_in_value(summary, forbidden_literals)
-            for artifact in evidence_dir.glob("*.json"):
-                payload = json.loads(artifact.read_text(encoding="utf-8"))
-                assert_no_private_paths_in_value(payload, forbidden_literals)
 
             return GovernedDispatchResult(
                 run_id=run_id,
@@ -381,33 +432,24 @@ def run_governed_dispatch(
         finally:
             kernel.close()
     except PreflightError as exc:
-        atomic_write_json(
-            evidence_dir / "preflight.json",
-            {"status": "failed", "code": exc.code, "error": redact(str(exc))},
-        )
-        atomic_write_json(
-            evidence_dir / "summary.json",
-            {
-                "run_id": run_id,
-                "outcome": "preflight_failed",
-                "error_code": exc.code,
-                "detached_safe": True,
-                "auto_retry": False,
-            },
+        _record_preflight_failure(
+            evidence_dir,
+            forbidden_literals,
+            code=exc.code,
+            message=str(exc),
+            run_id=run_id,
         )
         raise
     except Exception as exc:  # noqa: BLE001
-        atomic_write_json(
-            evidence_dir / "summary.json",
-            {
-                "run_id": run_id,
-                "outcome": "error",
-                "error_type": type(exc).__name__,
-                "error": redact(str(exc)),
-                "detached_safe": True,
-                "auto_retry": False,
-            },
-        )
+        error_summary = {
+            "run_id": run_id,
+            "outcome": "error",
+            "error_type": type(exc).__name__,
+            "error": sanitize_durable_text(str(exc), forbidden_literals),
+            "detached_safe": True,
+            "auto_retry": False,
+        }
+        persist_durable_json(evidence_dir / "summary.json", error_summary, forbidden_literals)
         raise
     finally:
         if lock is not None:

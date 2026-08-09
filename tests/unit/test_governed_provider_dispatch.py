@@ -18,6 +18,8 @@ from scripts.lib.governed_provider_runtime import (
     assert_no_private_paths_in_value,
     atomic_write_json,
     collect_forbidden_path_literals,
+    persist_durable_json,
+    resolve_git_dir,
     resolve_profile_authority,
     run_workspace_preflight,
     scan_task_for_absolute_paths,
@@ -30,6 +32,7 @@ from flow_engine.providers.cli_registry import (
     EXECUTION_PROFILE_ACCEPTANCE,
     EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
 )
+from flow_engine.providers.git_workspace_evidence import capture_git_baseline
 
 
 def _git(cwd: Path, *args: str) -> None:
@@ -109,22 +112,22 @@ def test_preflight_rejects_non_git_directory(tmp_path: Path) -> None:
     assert exc.value.code == "not_git_worktree"
 
 
-def test_preflight_rejects_dirty_worktree(tmp_path: Path) -> None:
+def test_preflight_allows_undeclared_dirty_for_dispatch_gate(tmp_path: Path) -> None:
     install = tmp_path / "install"
     repo = install / "repo"
     _init_clean_repo(repo)
     (repo / "dirty.txt").write_text("x", encoding="utf-8")
-    with pytest.raises(PreflightError) as exc:
-        run_workspace_preflight(
-            root=tmp_path,
-            workspace=repo,
-            installation_root=install,
-            write_set=["src/foo.py"],
-            task_text="do work",
-            pins=_cursor_pins(),
-            execution_profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
-        )
-    assert exc.value.code == "dirty_worktree"
+    result = run_workspace_preflight(
+        root=tmp_path,
+        workspace=repo,
+        installation_root=install,
+        write_set=["src/foo.py"],
+        task_text="do work",
+        pins=_cursor_pins(),
+        execution_profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+    )
+    assert result["status"] == "ok"
+    assert "clean_tree" not in result["checks"]
 
 
 def test_preflight_rejects_outside_installation_root(tmp_path: Path) -> None:
@@ -454,6 +457,346 @@ def test_durable_artifacts_exclude_fixture_absolute_paths(
     for path in result.evidence_dir.glob("*.json"):
         payload = json.loads(path.read_text(encoding="utf-8"))
         assert_no_private_paths_in_value(payload, forbidden)
+
+
+def _assert_evidence_path_private(evidence_dir: Path, forbidden: tuple[str, ...]) -> None:
+    for artifact in evidence_dir.glob("*.json"):
+        payload = json.loads(artifact.read_text(encoding="utf-8"))
+        assert_no_private_paths_in_value(payload, forbidden)
+
+
+def test_governed_dispatch_rejects_symlink_workspace_integration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    link = install / "link"
+    link.symlink_to(repo, target_is_directory=True)
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = _short_orch_root("symlink-int")
+    forbidden = collect_forbidden_path_literals(
+        installation_root=install,
+        workspace=install,
+        git_dir=install,
+    )
+    with pytest.raises(PreflightError) as exc:
+        run_governed_dispatch(
+            root=orch_root,
+            workspace=link,
+            installation_root=install,
+            provider="cursor",
+            profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+            write_set=["src/foo.py"],
+            task_text="task",
+            run_id="test-symlink-int",
+            pins=_cursor_pins(),
+            dispatch_hook=_mock_dispatch_complete(repo, []),
+        )
+    assert exc.value.code == "symlink_workspace"
+    evidence_dir = orch_root / GOVERNED_DISPATCH_REL / "test-symlink-int"
+    _assert_evidence_path_private(evidence_dir, forbidden)
+    preflight = json.loads((evidence_dir / "preflight.json").read_text(encoding="utf-8"))
+    assert preflight["code"] == "symlink_workspace"
+    assert install.as_posix() not in preflight["error"]
+
+
+def test_governed_dispatch_expected_head_drift_t11(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = _short_orch_root("head-drift")
+    create_calls = 0
+
+    def _no_create(*args: object, **kwargs: object) -> dict[str, object]:
+        nonlocal create_calls
+        create_calls += 1
+        raise AssertionError("create_run should not run")
+
+    monkeypatch.setattr("scripts.governed_provider_dispatch.create_run", _no_create)
+    forbidden = collect_forbidden_path_literals(
+        installation_root=install,
+        workspace=repo,
+        git_dir=repo,
+    )
+    with pytest.raises(PreflightError) as exc:
+        run_governed_dispatch(
+            root=orch_root,
+            workspace=repo,
+            installation_root=install,
+            provider="cursor",
+            profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+            write_set=["src/foo.py"],
+            task_text="task",
+            run_id="test-head-drift",
+            expected_head="deadbeef0000000000000000000000000000000000",
+            pins=_cursor_pins(),
+            dispatch_hook=_mock_dispatch_complete(repo, []),
+        )
+    assert exc.value.code == "head_drift"
+    assert create_calls == 0
+    evidence_dir = orch_root / GOVERNED_DISPATCH_REL / "test-head-drift"
+    _assert_evidence_path_private(evidence_dir, forbidden)
+
+
+def test_governed_dispatch_invalid_write_set_t10(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = _short_orch_root("invalid-ws")
+    with pytest.raises(PreflightError) as exc:
+        run_governed_dispatch(
+            root=orch_root,
+            workspace=repo,
+            installation_root=install,
+            provider="cursor",
+            profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+            write_set=[],
+            task_text="task",
+            run_id="test-invalid-ws",
+            pins=_cursor_pins(),
+            dispatch_hook=_mock_dispatch_complete(repo, []),
+        )
+    assert exc.value.code == "invalid_write_set"
+
+
+def test_governed_dispatch_staged_undeclared_t03(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "allowed.py").write_text("a=1\n", encoding="utf-8")
+    _git(repo, "add", "src/allowed.py")
+    _git(repo, "-c", "user.email=t@test", "-c", "user.name=t", "commit", "-m", "seed")
+    (repo / "staged-outside.py").write_text("x\n", encoding="utf-8")
+    _git(repo, "add", "staged-outside.py")
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = _short_orch_root("staged-t03")
+    result = run_governed_dispatch(
+        root=orch_root,
+        workspace=repo,
+        installation_root=install,
+        provider="cursor",
+        profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+        write_set=["src/allowed.py"],
+        task_text="task",
+        run_id="test-staged-t03",
+        pins=_cursor_pins(),
+        dispatch_hook=_mock_dispatch_complete(repo, []),
+    )
+    assert result.outcome == "write_set_fail"
+    assert result.summary["write_set_validation"] == "fail"
+
+
+def test_governed_dispatch_unstaged_undeclared_t04(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "allowed.py").write_text("a=1\n", encoding="utf-8")
+    _git(repo, "add", "src/allowed.py")
+    _git(repo, "-c", "user.email=t@test", "-c", "user.name=t", "commit", "-m", "seed")
+    (repo / "unstaged-outside.py").write_text("x\n", encoding="utf-8")
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = _short_orch_root("unstaged-t04")
+    result = run_governed_dispatch(
+        root=orch_root,
+        workspace=repo,
+        installation_root=install,
+        provider="cursor",
+        profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+        write_set=["src/allowed.py"],
+        task_text="task",
+        run_id="test-unstaged-t04",
+        pins=_cursor_pins(),
+        dispatch_hook=_mock_dispatch_complete(repo, []),
+    )
+    assert result.outcome == "write_set_fail"
+
+
+def test_linked_worktrees_both_acquire_locks_t17(tmp_path: Path) -> None:
+    install = tmp_path / "install"
+    main = install / "main"
+    _init_clean_repo(main)
+    linked1 = install / "linked1"
+    linked2 = install / "linked2"
+    _git(main, "worktree", "add", str(linked1), "-b", "slice-one")
+    _git(main, "worktree", "add", str(linked2), "-b", "slice-two")
+    orch_root = _short_orch_root("linked-t17")
+    ev1 = orch_root / GOVERNED_DISPATCH_REL / "run-l1"
+    ev2 = orch_root / GOVERNED_DISPATCH_REL / "run-l2"
+    ev1.mkdir(parents=True)
+    ev2.mkdir(parents=True)
+    first = acquire_worktree_lock(
+        root=orch_root,
+        installation_root=install,
+        workspace=linked1,
+        run_id="run-l1",
+        evidence_dir=ev1,
+    )
+    second = acquire_worktree_lock(
+        root=orch_root,
+        installation_root=install,
+        workspace=linked2,
+        run_id="run-l2",
+        evidence_dir=ev2,
+    )
+    assert first.lock_path != second.lock_path
+    first.release()
+    second.release()
+
+
+def test_stale_lock_terminal_monitor_recovery_t18(tmp_path: Path) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    orch_root = _short_orch_root("stale-t18")
+    stale_run = "stale-terminal"
+    stale_ev = orch_root / GOVERNED_DISPATCH_REL / stale_run
+    stale_ev.mkdir(parents=True)
+    persist_durable_json(
+        stale_ev / "monitor.json",
+        {"run_id": stale_run, "phase": "terminal"},
+        (),
+    )
+    git_dir = resolve_git_dir(repo)
+    lock_path = git_dir / "orchestrator-governed-dispatch.lock"
+    lock_path.write_text(
+        json.dumps({"run_id": stale_run, "pid": 999999, "acquired_at": "2020-01-01T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+    new_ev = orch_root / GOVERNED_DISPATCH_REL / "run-new"
+    new_ev.mkdir(parents=True)
+    handle = acquire_worktree_lock(
+        root=orch_root,
+        installation_root=install,
+        workspace=repo,
+        run_id="run-new",
+        evidence_dir=new_ev,
+    )
+    handle.release()
+
+
+def test_stale_lock_ttl_recovery_t19(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    orch_root = _short_orch_root("stale-t19")
+    stale_run = "stale-fresh"
+    stale_ev = orch_root / GOVERNED_DISPATCH_REL / stale_run
+    stale_ev.mkdir(parents=True)
+    persist_durable_json(
+        stale_ev / "monitor.json",
+        {"run_id": stale_run, "phase": "provider_running"},
+        (),
+    )
+    git_dir = resolve_git_dir(repo)
+    lock_path = git_dir / "orchestrator-governed-dispatch.lock"
+    lock_path.write_text(
+        json.dumps({"run_id": stale_run, "pid": 999999, "acquired_at": "2020-01-01T00:00:00+00:00"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "scripts.lib.governed_provider_runtime.DEFAULT_LOCK_TTL_SEC",
+        0,
+    )
+    new_ev = orch_root / GOVERNED_DISPATCH_REL / "run-new-ttl"
+    new_ev.mkdir(parents=True)
+    handle = acquire_worktree_lock(
+        root=orch_root,
+        installation_root=install,
+        workspace=repo,
+        run_id="run-new-ttl",
+        evidence_dir=new_ev,
+        lock_ttl_sec=0,
+    )
+    handle.release()
+
+
+def test_invoke_time_baseline_fresh_t23(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = _short_orch_root("baseline-t23")
+    calls: list[tuple[str, str]] = []
+    real_capture = capture_git_baseline
+
+    def counting_capture(cwd: Path, workspace_root: Path):
+        calls.append((str(cwd), str(workspace_root)))
+        return real_capture(cwd, workspace_root)
+
+    monkeypatch.setattr(
+        "scripts.governed_provider_dispatch.capture_git_baseline",
+        counting_capture,
+    )
+    monkeypatch.setattr(
+        "flow_engine.providers.host_runner.capture_git_baseline",
+        counting_capture,
+    )
+    run_governed_dispatch(
+        root=orch_root,
+        workspace=repo,
+        installation_root=install,
+        provider="cursor",
+        profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+        write_set=["src/foo.py"],
+        task_text="task",
+        run_id="test-baseline-t23",
+        pins=_cursor_pins(),
+        dispatch_hook=None,
+    )
+    assert len(calls) >= 2
+
+
+def test_credit_settlement_once_t28(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = _short_orch_root("credit-t28")
+    settle_calls = 0
+
+    def _count_settle(coord, **kwargs: object) -> dict[str, object]:
+        nonlocal settle_calls
+        settle_calls += 1
+        from scripts.lib.governed_provider_runtime import execute_coordinator_socket_delivery
+
+        return execute_coordinator_socket_delivery(coord=coord, **kwargs)
+
+    monkeypatch.setattr(
+        "scripts.governed_provider_dispatch.execute_coordinator_socket_delivery",
+        _count_settle,
+    )
+    result = run_governed_dispatch(
+        root=orch_root,
+        workspace=repo,
+        installation_root=install,
+        provider="cursor",
+        profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+        write_set=["src/foo.py"],
+        task_text="task",
+        run_id="test-credit-t28",
+        pins=_cursor_pins(),
+        dispatch_hook=None,
+    )
+    assert settle_calls == 1
+    assert result.summary["credit_settlement"]["settlement_count"] == 1
+    assert result.summary["credit_settlement"]["open_reservations"] == 0
 
 
 def test_governed_dispatch_does_not_use_host_runner_main_entry() -> None:
