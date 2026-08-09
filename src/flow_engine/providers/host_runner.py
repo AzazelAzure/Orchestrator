@@ -297,7 +297,7 @@ def provider_argv(
             argv.extend(prompt_args)
             return tuple(argv)
         argv = [
-            executable, "--print", "--output-format", "stream-json",
+            executable, "--print", "--output-format", "json",
             "--model", binding.model, "--force",
         ]
         argv.extend(prompt_args)

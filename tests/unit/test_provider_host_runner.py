@@ -469,9 +469,19 @@ def test_codex_admin_argv_omits_skip_git_repo_check(tmp_path: Path) -> None:
     )
 
 
-def test_cursor_implementation_argv_uses_force_without_mode_flag(tmp_path: Path) -> None:
+def test_cursor_acceptance_argv_uses_stream_json_with_ask_and_trust(tmp_path: Path) -> None:
+    binding = _binding(tmp_path, "cursor", execution_profile=EXECUTION_PROFILE_ACCEPTANCE)
+    argv = provider_argv(binding, "acceptance probe")
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert argv[argv.index("--mode") + 1] == "ask"
+    assert "--trust" in argv
+    assert "--force" not in argv
+
+
+def test_cursor_implementation_argv_uses_json_output_without_mode_flag(tmp_path: Path) -> None:
     binding = _binding(tmp_path, "cursor", execution_profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION)
     argv = provider_argv(binding, "implement slice")
+    assert argv[argv.index("--output-format") + 1] == "json"
     assert "--force" in argv
     assert "--trust" not in argv
     assert "--mode" not in argv
@@ -681,6 +691,55 @@ def test_write_set_validation_rejects_escape(tmp_path: Path) -> None:
         validate_write_set(["/etc/passwd"], tmp_path)
     with pytest.raises(ValueError, match="escapes"):
         validate_write_set(["../outside"], tmp_path)
+
+
+def test_cursor_implementation_single_json_terminal_with_write_set_evidence(
+    tmp_path: Path,
+) -> None:
+    """Implementation profile uses stable terminal JSON; parser still enforces write_set."""
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    src = worktree / "src"
+    src.mkdir()
+    (src / "allowed.py").write_text("x=1\n", encoding="utf-8")
+    import subprocess as sp
+
+    sp.run(["git", "init"], cwd=worktree, capture_output=True, check=True)
+    sp.run(["git", "add", "src/allowed.py"], cwd=worktree, check=True)
+    sp.run(
+        ["git", "-c", "user.email=test@test", "-c", "user.name=test", "commit", "-m", "init"],
+        cwd=worktree,
+        check=True,
+    )
+    (src / "allowed.py").write_text("x=2\n", encoding="utf-8")
+
+    binding = ProviderBinding(
+        provider="cursor",
+        executable=_fake_cli(tmp_path, "cursor"),
+        model="cursor-test-model",
+        workspace_root=worktree,
+        socket_path=tmp_path / "cursor.sock",
+        auth_token="test-only-host-token",
+        cli_version_pin="2026.08.04-aaa8809",
+        allowed_models=("cursor-test-model",),
+        execution_profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+    )
+    runner = HostRunner(binding)
+    handshake = runner.handshake()
+    packet = _invoke_packet(
+        runner,
+        handshake,
+        invocation_id="inv-json-terminal",
+        task_packet={"objective": "single terminal json", "write_set": ["src/"]},
+    )
+    result = runner.invoke(packet)
+    assert result["outcome"] == "complete"
+    assert result["provider_call_id"] == "call-1"
+    assert result["write_set"] == ["src"]
+    assert result["write_set_validation"] == "pass"
+    assert "src/allowed.py" in result["changed_paths"]
+    assert result["reconciliation_required"] is False
+    assert "call-1" in result["redacted_output"]
 
 
 def test_write_set_violation_fails_without_deleting_evidence(tmp_path: Path) -> None:
