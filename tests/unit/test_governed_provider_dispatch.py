@@ -11,14 +11,19 @@ from typing import Callable
 import pytest
 from scripts.governed_provider_dispatch import run_governed_dispatch
 from scripts.lib.governed_provider_runtime import (
+    CONSERVATIVE_AF_UNIX_PATH_LIMIT,
     GOVERNED_DISPATCH_REL,
     PreflightError,
     ProfileConflictError,
+    _cleanup_ephemeral_socket_home,
     acquire_worktree_lock,
+    allocate_ephemeral_unix_socket,
     assert_no_private_paths_in_value,
     atomic_write_json,
     collect_forbidden_path_literals,
+    ephemeral_socket_placement_valid,
     persist_durable_json,
+    release_ephemeral_host_runner,
     resolve_git_dir,
     resolve_profile_authority,
     run_workspace_preflight,
@@ -213,12 +218,32 @@ def test_worktree_lock_blocks_second_dispatch(tmp_path: Path) -> None:
     first.release()
 
 
-def test_ephemeral_host_runner_socket_under_evidence_dir(
+def _managed_socket_homes() -> set[Path]:
+    base = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp").resolve()
+    return {p.resolve() for p in base.glob("ogwd-*") if p.is_dir()}
+
+
+def test_ephemeral_socket_placement_uses_path_containment_not_prefix(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    decoy = tmp_path / "evidence_backup"
+    decoy.mkdir()
+    decoy_socket = decoy / "s.sock"
+    decoy_socket.touch()
+    assert not ephemeral_socket_placement_valid(decoy_socket, evidence)
+    nested = evidence / "nested"
+    nested.mkdir()
+    nested_socket = nested / "s.sock"
+    nested_socket.touch()
+    assert ephemeral_socket_placement_valid(nested_socket, evidence)
+
+
+def test_release_ephemeral_host_runner_stops_thread_and_cleans_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _install_cursor_executable(tmp_path, monkeypatch)
-    evidence = tmp_path / "evidence"
-    evidence.mkdir()
+    evidence = tmp_path / ("deep-" * 50) / "evidence"
+    evidence.mkdir(parents=True)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     binding = build_binding(
@@ -228,9 +253,107 @@ def test_ephemeral_host_runner_socket_under_evidence_dir(
         run_dir=evidence,
         execution_profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
     )
-    _, thread, socket_path, _ = start_ephemeral_host_runner(binding, evidence)
+    server, thread, socket_path, _ = start_ephemeral_host_runner(binding, evidence)
+    ephemeral_home = socket_path.parent
+    assert ephemeral_home.name.startswith("ogwd-")
+    release_ephemeral_host_runner(server, thread)
+    assert not thread.is_alive()
+    assert not ephemeral_home.exists()
+
+
+def test_ephemeral_unix_socket_short_under_deep_evidence_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_cursor_executable(tmp_path, monkeypatch)
+    evidence = tmp_path / ("deep-" * 50) / "evidence"
+    evidence.mkdir(parents=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    binding = build_binding(
+        "cursor",
+        root=workspace,
+        pins=_cursor_pins(),
+        run_dir=evidence,
+        execution_profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+    )
+    server, thread, socket_path, _ = start_ephemeral_host_runner(binding, evidence)
+    assert len(os.fsencode(str(socket_path))) <= CONSERVATIVE_AF_UNIX_PATH_LIMIT
+    assert not str(socket_path.resolve()).startswith(str(evidence.resolve()))
+    assert ephemeral_socket_placement_valid(socket_path, evidence)
+    release_ephemeral_host_runner(server, thread)
+
+
+def test_ephemeral_unix_socket_cleanup_removes_private_home(tmp_path: Path) -> None:
+    evidence = tmp_path / ("deep-" * 50) / "evidence"
+    evidence.mkdir(parents=True)
+    socket_path, ephemeral_home = allocate_ephemeral_unix_socket(evidence)
+    assert ephemeral_home is not None
+    assert socket_path.parent == ephemeral_home
+    assert ephemeral_home.is_dir()
+    _cleanup_ephemeral_socket_home(ephemeral_home)
+    assert not ephemeral_home.exists()
+
+
+def test_ephemeral_unix_socket_keeps_shallow_evidence_placement(tmp_path: Path) -> None:
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    socket_path, ephemeral_home = allocate_ephemeral_unix_socket(evidence)
+    assert ephemeral_home is None
     assert str(socket_path.resolve()).startswith(str(evidence.resolve()))
-    thread.join(timeout=1)
+
+
+def test_governed_dispatch_allows_managed_short_socket_deep_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    install.mkdir()
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = Path("/tmp") / f"ogwd-socket-gov-{os.getpid()}"
+    orch_root.mkdir(parents=True, exist_ok=True)
+    long_run_id = "test-deep-socket-" + ("x" * 120)
+    result = run_governed_dispatch(
+        root=orch_root,
+        workspace=repo,
+        installation_root=install,
+        provider="cursor",
+        profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+        write_set=["src/foo.py"],
+        task_text="task",
+        run_id=long_run_id,
+        pins=_cursor_pins(),
+        dispatch_hook=_mock_dispatch_complete(repo, []),
+    )
+    assert result.outcome == "complete"
+
+
+def test_governed_dispatch_terminal_cleanup_removes_managed_socket_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install = tmp_path / "install"
+    install.mkdir()
+    repo = install / "repo"
+    _init_clean_repo(repo)
+    _install_cursor_executable(tmp_path, monkeypatch)
+    orch_root = Path("/tmp") / f"ogwd-socket-term-{os.getpid()}"
+    orch_root.mkdir(parents=True, exist_ok=True)
+    before = _managed_socket_homes()
+    long_run_id = "test-terminal-cleanup-" + ("x" * 120)
+    run_governed_dispatch(
+        root=orch_root,
+        workspace=repo,
+        installation_root=install,
+        provider="cursor",
+        profile=EXECUTION_PROFILE_CURSOR_IMPLEMENTATION,
+        write_set=["src/foo.py"],
+        task_text="task",
+        run_id=long_run_id,
+        pins=_cursor_pins(),
+        dispatch_hook=_mock_dispatch_complete(repo, []),
+    )
+    after = _managed_socket_homes()
+    assert after == before
 
 
 def test_atomic_write_json_no_partial_file(tmp_path: Path) -> None:

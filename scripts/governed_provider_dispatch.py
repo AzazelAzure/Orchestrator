@@ -32,11 +32,13 @@ from scripts.lib.governed_provider_runtime import (  # noqa: E402
     acquire_worktree_lock,
     assert_no_private_paths_in_value,
     collect_forbidden_path_literals,
+    ephemeral_socket_placement_valid,
     evidence_dir_rel,
     execute_coordinator_socket_delivery,
     persist_durable_json,
     register_interrupt_handler,
     register_lock_cleanup,
+    release_ephemeral_host_runner,
     remove_ephemeral_workspace_locator,
     resolve_git_dir,
     run_workspace_preflight,
@@ -65,6 +67,7 @@ from flow_engine.providers.git_workspace_evidence import (  # noqa: E402
     validate_paths_against_write_set,
 )
 from flow_engine.providers.host_runner import (  # noqa: E402
+    HostRunnerServer,
     canonical_invocation_packet,
     validate_write_set,
 )
@@ -199,6 +202,7 @@ def run_governed_dispatch(
     workspace = workspace_input.resolve()
     forbidden_literals = early_forbidden
     lock: WorktreeLockHandle | None = None
+    server: HostRunnerServer | None = None
     server_thread: threading.Thread | None = None
 
     try:
@@ -270,9 +274,9 @@ def run_governed_dispatch(
             forbidden_literals,
         )
 
-        _, server_thread, socket_path, binding = start_ephemeral_host_runner(binding, evidence_dir)
-        if not str(socket_path.resolve()).startswith(str(evidence_dir.resolve())):
-            raise RuntimeError("ephemeral socket path must live under evidence_dir")
+        server, server_thread, socket_path, binding = start_ephemeral_host_runner(binding, evidence_dir)
+        if not ephemeral_socket_placement_valid(socket_path, evidence_dir):
+            raise RuntimeError("ephemeral socket path placement is invalid")
 
         db_path = evidence_dir / "runtime.db"
         kernel = Kernel.init(db_path)
@@ -455,8 +459,8 @@ def run_governed_dispatch(
         if lock is not None:
             lock.release()
         remove_ephemeral_workspace_locator(root, run_id)
-        if server_thread is not None:
-            server_thread.join(timeout=1)
+        if server is not None and server_thread is not None:
+            release_ephemeral_host_runner(server, server_thread)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
