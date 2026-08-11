@@ -38,7 +38,7 @@ dev = ["pytest>=8.0", "ruff>=0.9", "pyyaml>=6.0"]
 mcp = ["mcp>=1.27,<2"]
 api = [
   "django>=5.0",
-  "djangorestframework>=3.15",
+  "djangorestframework>=3.18.0",
   "drf-spectacular>=0.27",
   "django-cors-headers>=4.0",
   "gunicorn>=22.0",
@@ -50,7 +50,7 @@ worker = [
 ]
 control-plane = [
   "django>=5.0",
-  "djangorestframework>=3.15",
+  "djangorestframework>=3.18.0",
   "drf-spectacular>=0.27",
   "django-cors-headers>=4.0",
   "gunicorn>=22.0",
