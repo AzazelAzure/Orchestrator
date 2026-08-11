@@ -7,6 +7,11 @@ the `flow_engine` Python package (`orchestrator` on PyPI metadata).
 
 ### Added
 
+- **Portfolio stub systemd unit (docs backfill)** — `deploy/vps/systemd/portfolio-stub.service`
+  persisted alongside ecosystem/bootstrap systemd units from the 2026-07-28 VPS
+  deploy-ecosystem landing; previously present in-tree without an explicit
+  changelog callout. No runtime behavior change in this docs-only note.
+
 - **ORCH-GWD-2026-08-09** — Governed repository-workspace dispatch:
   `scripts/governed_provider_dispatch.py` selects a clean Git worktree under a
   required `--installation-root`, binds `ProviderBinding.workspace_root`, runs
