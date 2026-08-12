@@ -245,3 +245,16 @@ def test_base_ops_console_has_no_host_publish() -> None:
     compose = _load(BASE)
     console = compose["services"]["ops-console"]
     assert "ports" not in console
+
+
+def test_vps_env_example_has_no_all_interface_api_bind() -> None:
+    example = ROOT / "deploy/vps/.env.vps.example"
+    text = example.read_text(encoding="utf-8")
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#") or not stripped.startswith("ORCH_API_BIND="):
+            continue
+        value = stripped.split("=", 1)[1].strip().strip("\"'")
+        assert value.startswith("127.0.0.1:"), (
+            f".env.vps.example must not publish all-interfaces ORCH_API_BIND ({value!r})"
+        )

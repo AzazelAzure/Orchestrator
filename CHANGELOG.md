@@ -7,6 +7,8 @@ the `flow_engine` Python package (`orchestrator` on PyPI metadata).
 
 ### Added
 
+- **VPS publish contract guard (2026-08-12)** — `test_vps_env_example_has_no_all_interface_api_bind` fails closed if `deploy/vps/.env.vps.example` reintroduces bare `ORCH_API_BIND=HOST:PORT` all-interface publish (loopback-only or omit required).
+
 - **ORCH-GWD-2026-08-09** — Governed repository-workspace dispatch:
   `scripts/governed_provider_dispatch.py` selects a clean Git worktree under a
   required `--installation-root`, binds `ProviderBinding.workspace_root`, runs
