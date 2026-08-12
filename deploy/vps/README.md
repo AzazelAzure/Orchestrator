@@ -2,6 +2,8 @@
 
 Install Orchestrator on the shared hosting VPS for Cloudflare Tunnel → edge proxy `:8443` routing.
 
+**Secret hygiene:** do not run raw `podman-compose` against `.env.vps` (it prints interpolated `-e KEY=value`). Use [`orch_vps_compose.sh`](orch_vps_compose.sh) / [`vps-compose.sh`](vps-compose.sh) or Headquarters `bin/hq-vps-compose orch …`.
+
 ## One-command deploy (from dev machine)
 
 ```bash
